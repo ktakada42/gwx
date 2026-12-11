@@ -221,6 +221,63 @@ pub fn local_branch_exists(cwd: &Path, branch: &str) -> bool {
     )
 }
 
+/// Resolve an explicit start point before creating the child. HEAD, revision
+/// expressions, tags and raw commit IDs are valid starts but do not name a parent.
+pub fn named_local_branch(dir: &Path, start: &str) -> Option<String> {
+    let reference = output(
+        dir,
+        [
+            "rev-parse",
+            "--verify",
+            "--symbolic-full-name",
+            "--end-of-options",
+            start,
+        ],
+    )
+    .ok()?;
+    let name = reference.strip_prefix("refs/heads/")?;
+    (start == name || start == reference || Some(start) == reference.strip_prefix("refs/"))
+        .then(|| name.to_owned())
+}
+
+/// Repository-local branch settings, read together for a listing. NUL separates
+/// entries so a multiline config value cannot be mistaken for another key.
+pub fn branch_parents(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let result = git_in(dir)
+        .args([
+            "config",
+            "--local",
+            "--null",
+            "--get-regexp",
+            r"^branch\..*\.gwx-base$",
+        ])
+        .output()?;
+    if result.status.code() == Some(1) {
+        return Ok(BTreeMap::new());
+    }
+    if !result.status.success() {
+        bail!(
+            "could not read branch parents: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+    }
+    let mut parents = BTreeMap::new();
+    for bytes in result.stdout.split(|&byte| byte == 0) {
+        let Ok(entry) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        if let Some((key, value)) = entry.split_once('\n') {
+            if let Some(branch) = key
+                .strip_prefix("branch.")
+                .and_then(|k| k.strip_suffix(".gwx-base"))
+            {
+                parents.insert(branch.to_owned(), value.to_owned());
+            }
+        }
+    }
+    Ok(parents)
+}
+
 /// Remote-tracking branches whose name after the remote matches `branch`.
 ///
 /// Returns entries such as `origin/feature/foo`.
@@ -299,10 +356,10 @@ pub fn is_dirty(path: &Path) -> Result<bool> {
     Ok(!output(path, ["status", "--porcelain"])?.is_empty())
 }
 
-/// What `HEAD` of the main worktree already holds of a branch.
+/// What the merge target already holds of a branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Merged {
-    /// The branch is at `HEAD` with no commits of its own and has never been pushed.
+    /// The untracked branch appears to have no commits of its own.
     New,
     /// Its commits are reachable from `HEAD`.
     Commits,
@@ -320,7 +377,7 @@ pub enum Merged {
 /// is made up front. The content test costs a call per branch, so it is only
 /// made for the branches ancestry turned down — in practice the handful that
 /// have a worktree.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MergeState {
     main: PathBuf,
     ancestors: Vec<String>,
@@ -345,12 +402,66 @@ impl MergeState {
         })
     }
 
-    pub fn of(&self, branch: &str) -> Merged {
+    /// Prefer HEAD; consult only a recorded, distinct local branch on a miss.
+    /// The optional name identifies results that rely on the parent for deletion.
+    pub fn of<'a>(&self, branch: &str, parent: Option<&'a str>) -> (Merged, Option<&'a str>) {
+        let on_head = self.on_head(branch);
+        if on_head != Merged::No {
+            return (on_head, None);
+        }
+        let Some(parent) = parent.filter(|p| *p != branch) else {
+            return (Merged::No, None);
+        };
+        let (Some(child_tip), Some(parent_tip)) =
+            (self.branch_heads.get(branch), self.branch_heads.get(parent))
+        else {
+            return (Merged::No, None);
+        };
+        if Some(parent_tip) == self.head_commit.as_ref() {
+            return (Merged::No, None);
+        }
+        // An untouched child initially shares the tip of its parent. A later
+        // fast-forward also leaves both refs at one commit, but the child has
+        // moved since creation. Keep a fresh checkout out of clean's selection.
+        if child_tip == parent_tip && self.tracking(branch) == Tracking::Untracked {
+            let reflog = output(
+                &self.main,
+                [
+                    "reflog",
+                    "show",
+                    "-2",
+                    "--format=%H",
+                    &format!("refs/heads/{branch}"),
+                ],
+            );
+            if reflog.is_ok_and(|entries| entries.lines().count() == 1) {
+                return (Merged::New, Some(parent));
+            }
+        }
+        if check(
+            &self.main,
+            ["merge-base", "--is-ancestor", child_tip, parent_tip],
+        ) {
+            return (Merged::Commits, Some(parent));
+        }
+        if let Ok(tree) = output(&self.main, ["rev-parse", &format!("{parent_tip}^{{tree}}")]) {
+            if self.merging_would_change_nothing(child_tip, parent_tip, &tree) {
+                return (Merged::Changes, Some(parent));
+            }
+        }
+        (Merged::No, None)
+    }
+
+    pub fn tracking(&self, branch: &str) -> Tracking {
+        self.tracking
+            .get(branch)
+            .copied()
+            .unwrap_or(Tracking::Untracked)
+    }
+
+    fn on_head(&self, branch: &str) -> Merged {
         if self.ancestors.iter().any(|b| b == branch) {
-            let is_untracked = self
-                .tracking
-                .get(branch)
-                .is_none_or(|t| *t == Tracking::Untracked);
+            let is_untracked = self.tracking(branch) == Tracking::Untracked;
             let is_at_head = self
                 .branch_heads
                 .get(branch)
@@ -361,60 +472,26 @@ impl MergeState {
             }
             return Merged::Commits;
         }
-        if self.merging_would_change_nothing(branch) {
+        if self.head_tree.as_ref().is_some_and(|tree| {
+            self.merging_would_change_nothing(&format!("refs/heads/{branch}"), "HEAD", tree)
+        }) {
             return Merged::Changes;
         }
         Merged::No
     }
 
-    /// `true` when merging `branch` into `HEAD` would produce `HEAD`'s tree.
-    ///
-    /// This is the question `git branch --merged` cannot answer. It asks about
-    /// ancestry, and a squash merge writes the branch's cumulative diff as one
-    /// new commit, leaving the original commits unreferenced — merged in
-    /// content and invisible to the check. Merging the two in memory and
-    /// comparing the result with `HEAD` asks about the content instead, which
-    /// covers a rebase merge and a conflict resolved during the merge too.
-    ///
-    /// What it deliberately does not do is answer `true` for a branch whose
-    /// work was merged and then reverted: the merge would put the reverted
-    /// changes back, so the trees differ. That matters because this answer is
-    /// what lets `--with-branch` delete a branch git itself would refuse.
-    ///
-    /// Three ways for the call to fail, all of which mean `false` rather than
-    /// an error: a conflict exits 1, git before 2.38 does not know
-    /// `--write-tree`, and a branch that is gone cannot be merged. Each leaves
-    /// the ancestry answer standing on its own, which is what gwx did before.
-    ///
-    /// `--write-tree` writes the merged tree to the object store. When the
-    /// answer is `true` that tree is `HEAD`'s own and already there, so the
-    /// common case writes nothing; an unmerged branch leaves a tree that `git
-    /// gc` prunes with every other unreachable object.
-    fn merging_would_change_nothing(&self, branch: &str) -> bool {
-        let Some(head_tree) = &self.head_tree else {
-            return false;
-        };
-        let merges_clean = output(&self.main, ["merge-tree", "--write-tree", "HEAD", branch])
-            .is_ok_and(|tree| tree == *head_tree);
-        merges_clean && self.introduces_something(branch)
-    }
-
-    /// `true` if `branch` changed anything at all since it left `HEAD`.
-    ///
-    /// A branch that changed nothing merges into anything without effect, so
-    /// the tree comparison above says `true` about it while proving nothing:
-    /// there is no work on it to find on `HEAD`. Such a branch is still live —
-    /// its commits are real, and whether they are anywhere else is a question
-    /// its upstream answers — so it keeps the state its tracking gives it.
-    ///
-    /// `HEAD...branch` is the diff from the merge base to the branch, which is
-    /// exactly the work the branch claims. `--quiet` reports it as an exit
-    /// code: 0 for no difference.
-    fn introduces_something(&self, branch: &str) -> bool {
-        !check(
-            &self.main,
-            ["diff", "--quiet", &format!("HEAD...{branch}"), "--"],
-        )
+    /// A rewritten branch is integrated if replaying its work would leave the
+    /// target tree intact. A branch with no changes would pass that check
+    /// against any target, so require a real diff from the merge base as well.
+    fn merging_would_change_nothing(&self, branch: &str, target: &str, tree: &str) -> bool {
+        let clean = output(&self.main, ["merge-tree", "--write-tree", target, branch])
+            .is_ok_and(|merged| merged == tree);
+        clean
+            && git_in(&self.main)
+                .args(["diff", "--quiet", &format!("{target}...{branch}"), "--"])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.code() == Some(1))
     }
 }
 
@@ -422,7 +499,7 @@ impl MergeState {
 fn merged_branches(main: &Path) -> Result<Vec<String>> {
     let out = output(
         main,
-        ["branch", "--merged", "HEAD", "--format=%(refname:short)"],
+        ["branch", "--merged", "HEAD", "--format=%(refname:strip=2)"],
     )?;
     Ok(non_empty_lines(&out))
 }
@@ -446,7 +523,7 @@ pub fn branch_refs(main: &Path) -> Result<(BTreeMap<String, Tracking>, BTreeMap<
         main,
         [
             "for-each-ref",
-            "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(objectname)",
+            "--format=%(refname:strip=2)\t%(upstream:short)\t%(upstream:track)\t%(symref)\t%(objectname)",
             "refs/heads/",
         ],
     )?;
@@ -455,28 +532,26 @@ pub fn branch_refs(main: &Path) -> Result<(BTreeMap<String, Tracking>, BTreeMap<
     let mut heads_map = BTreeMap::new();
     for line in out.lines() {
         let mut fields = line.split('\t');
-        let (Some(branch), Some(upstream), Some(track), Some(objectname)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(branch), Some(upstream), Some(track), Some(symref), Some(objectname)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
         if branch.is_empty() {
             continue;
         }
         tracking_map.insert(branch.to_string(), parse_tracking(upstream, track));
-        heads_map.insert(branch.to_string(), objectname.to_string());
+        // A symbolic parent can point straight back to the child. Only a
+        // direct ref independently retains the commit after branch deletion.
+        if symref.is_empty() {
+            heads_map.insert(branch.to_string(), objectname.to_string());
+        }
     }
     Ok((tracking_map, heads_map))
-}
-
-/// How every local branch stands against its upstream.
-///
-/// One call for the whole repository, and the ahead count comes free with it:
-/// asking `for-each-ref` for `%(upstream:track)` measured the same as asking
-/// for the upstream name alone, and a tenth of the merged-branch check the
-/// picker already makes.
-pub fn tracking(main: &Path) -> Result<BTreeMap<String, Tracking>> {
-    branch_refs(main).map(|(tracking, _)| tracking)
 }
 
 /// Reads one row of `for-each-ref` output.

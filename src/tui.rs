@@ -77,6 +77,8 @@ pub fn should_pick(repo: &Repo) -> Result<bool> {
 /// One row of the list.
 struct Item {
     name: String,
+    parent: Option<String>,
+    depth: usize,
     path: PathBuf,
     head: String,
     /// `None` until [`StatusFeed`] reports back.
@@ -424,11 +426,12 @@ fn pending(repo: &Repo, picker: &Picker) -> Option<Pending> {
         )));
     }
     let dirty = git::is_dirty(&worktree.path).unwrap_or(false);
-    let merged = worktree
-        .branch
-        .as_deref()
-        .zip(git::MergeState::read(&repo.main).ok())
-        .is_some_and(|(b, merges)| merges.of(b) != git::Merged::No);
+    let merged = worktree.branch.as_deref().is_some_and(|branch| {
+        let parents = git::branch_parents(&repo.main).unwrap_or_default();
+        git::MergeState::read(&repo.main).is_ok_and(|merges| {
+            merges.of(branch, parents.get(branch).map(String::as_str)).0 != git::Merged::No
+        })
+    });
 
     Some(Pending::Ask(Subject {
         worktree,
@@ -637,9 +640,20 @@ fn load(repo: &Repo) -> Result<Vec<Item>> {
         return Ok(Vec::new());
     };
 
-    Ok(worktrees
+    let parents = git::branch_parents(&repo.main)?;
+    let order = crate::repo::parent_order(worktrees.iter().map(|wt| {
+        let branch = wt.branch.as_deref();
+        let parent = branch
+            .and_then(|b| parents.get(b))
+            .filter(|_| wt.path != main.path);
+        (branch, parent.map(String::as_str))
+    }));
+    Ok(order
         .into_iter()
-        .map(|wt| Item {
+        .map(|(index, depth)| (worktrees[index].clone(), depth))
+        .map(|(wt, depth)| Item {
+            parent: wt.branch.as_ref().and_then(|b| parents.get(b)).cloned(),
+            depth,
             name: repo.display_name(&wt, &main),
             head: wt.short_head(),
             note: None,
@@ -665,6 +679,7 @@ struct StatusFeed {
 /// to another thread.
 struct StatusJob {
     index: usize,
+    parent: Option<String>,
     path: PathBuf,
     branch: Option<String>,
     is_main: bool,
@@ -680,6 +695,7 @@ impl StatusFeed {
             .enumerate()
             .map(|(index, item)| StatusJob {
                 index,
+                parent: item.parent.clone(),
                 path: item.path.clone(),
                 branch: item.worktree.branch.clone(),
                 is_main: item.is_main,
@@ -688,7 +704,7 @@ impl StatusFeed {
             .collect();
 
         std::thread::spawn(move || {
-            let merges = git::MergeState::read(&main).ok();
+            let merges = git::MergeState::read(&main).ok().map(std::sync::Arc::new);
             let mut workers = Vec::new();
             for subject in subjects {
                 let merges = merges.clone();
@@ -696,7 +712,8 @@ impl StatusFeed {
                     let note = note(
                         &subject.path,
                         subject.branch.as_deref(),
-                        merges.as_ref(),
+                        subject.parent.as_deref(),
+                        merges.as_deref(),
                         subject.is_main,
                         &subject.flags,
                     );
@@ -752,6 +769,7 @@ impl StatusFeed {
 fn note(
     path: &std::path::Path,
     branch: Option<&str>,
+    parent: Option<&str>,
     merges: Option<&git::MergeState>,
     is_main: bool,
     flags: &[&str],
@@ -765,14 +783,16 @@ fn note(
         if let Some((branch, merges)) = branch.zip(merges) {
             // Squash-merged and plainly merged both read as "merged" here.
             // A brand-new branch with no commits of its own reads as "new".
-            match merges.of(branch) {
-                git::Merged::Commits | git::Merged::Changes => {
-                    notes.push("merged".to_string());
+            match merges.of(branch, parent) {
+                (git::Merged::Commits | git::Merged::Changes, target) => {
+                    notes.push(
+                        target.map_or_else(|| "merged".to_string(), |p| format!("merged into {p}")),
+                    );
                 }
-                git::Merged::New => {
+                (git::Merged::New, _) => {
                     notes.push("new".to_string());
                 }
-                git::Merged::No => {}
+                (git::Merged::No, _) => {}
             }
         }
     }
@@ -1052,7 +1072,7 @@ fn draw(
     let matches = picker.matches();
     let name_width = matches
         .iter()
-        .map(|&i| picker.items[i].name.chars().count())
+        .map(|&i| picker.items[i].depth * 2 + picker.items[i].name.chars().count())
         .max()
         .unwrap_or(0)
         // Never narrower than the column it is labelled with.
@@ -1087,8 +1107,11 @@ fn draw(
         // The marker column says "you are standing here"; the cursor is the
         // highlight, so the two never compete for the same character.
         let marker = if item.is_current { "*" } else { " " };
+        let indent = item.depth * 2;
+        let width = name_width - indent;
         let line = format!(
-            "{marker} {:<name_width$}  {}  {}",
+            "{marker} {:indent$}{:<width$}  {}  {}",
+            "",
             item.name,
             item.head,
             item.note.as_deref().unwrap_or(PENDING)
@@ -1447,6 +1470,8 @@ mod tests {
     fn item(name: &str, path: &str) -> Item {
         Item {
             name: name.to_string(),
+            parent: None,
+            depth: 0,
             path: PathBuf::from(path),
             head: "abc1234".to_string(),
             note: None,
@@ -2352,6 +2377,51 @@ mod tests {
     }
 
     #[test]
+    fn picker_groups_by_recorded_branch_and_reports_the_merge_target() {
+        let fixture = Fixture::new(&["child", "parent", "grandchild", "orphan"]);
+        let main = &fixture.main;
+        for (child, parent) in [
+            ("child", "parent"),
+            ("grandchild", "child"),
+            ("orphan", "missing"),
+        ] {
+            git_in(
+                main,
+                &["config", &format!("branch.{child}.gwx-base"), parent],
+            );
+        }
+        git_in(main, &["config", "gwx.alias.kid", "child"]);
+        git_in(
+            &fixture.worktree("child"),
+            &["commit", "--allow-empty", "-m", "child commit"],
+        );
+        git_in(
+            &fixture.worktree("parent"),
+            &["merge", "--no-ff", "--no-edit", "child"],
+        );
+        let repo = fixture.repo();
+        let mut picker = Picker::new(load(&repo).unwrap());
+        let frame = frame_of(|out| draw(out, &mut picker, None, WIDE, &mut None));
+        assert!(frame.row(2).starts_with("  orphan"));
+        assert!(frame.row(3).starts_with("  parent"));
+        assert!(frame.row(4).starts_with("    kid"));
+        assert!(frame.row(5).starts_with("      grandchild"));
+        let merges = git::MergeState::read(main).unwrap();
+        let child = &picker.items[3];
+        assert_eq!(
+            note(
+                &child.path,
+                child.worktree.branch.as_deref(),
+                child.parent.as_deref(),
+                Some(&merges),
+                false,
+                &[]
+            ),
+            "merged into parent"
+        );
+    }
+
+    #[test]
     fn the_list_leads_with_the_main_worktree_and_marks_where_you_are() {
         let fixture = Fixture::new(&["feature/auth"]);
         let items = load(&fixture.repo()).unwrap();
@@ -2390,6 +2460,7 @@ mod tests {
             note(
                 &fixture.worktree("feature/auth"),
                 Some("feature/auth"),
+                None,
                 Some(&merges),
                 false,
                 &[]
@@ -2402,6 +2473,7 @@ mod tests {
             note(
                 &fixture.worktree("feature/auth"),
                 Some("feature/auth"),
+                None,
                 Some(&merges),
                 false,
                 &["locked"]
@@ -2410,7 +2482,7 @@ mod tests {
         );
         // The main worktree's branch is merged into itself, which says nothing.
         assert_eq!(
-            note(&fixture.main, Some("main"), Some(&merges), true, &[]),
+            note(&fixture.main, Some("main"), None, Some(&merges), true, &[]),
             ""
         );
     }

@@ -39,6 +39,20 @@ The branch is resolved in this order:
    (`origin/feature/auth` → `feature/auth`).
 3. **Otherwise** → create the branch from `HEAD`, or from `--from` when given.
 
+With `gwx add child --from parent`, gwx records the named local branch
+`parent` in the repository's Git config under `branch.child.gwx-base`.
+Cleanup checks this branch as soon as it is recorded. A tag or commit ID
+still creates the branch and worktree. The creation message says that no
+parent was recorded. Omitting `--from` keeps the usual start point and leaves
+new branches without a recorded parent. Checking out an existing branch
+preserves its setting.
+
+To set or change the parent of an existing branch, run
+`git config --local branch.child.gwx-base release`. To clear it, run
+`git config --local --unset branch.child.gwx-base`. Update the setting after
+renaming a parent or changing the intended merge target; a stored name will
+also match a new branch created later under that name.
+
 Use `--alias <alias>` (or `-a <alias>`) to assign a short alias to the worktree
 at creation time. The alias will be shown in `gwx list` and accepted wherever
 a worktree name is expected (`gwx cd`, `gwx remove`, etc.).
@@ -113,7 +127,8 @@ gwx remove <name> [--with-branch] [--force] [--no-hooks]
 
 Refuses to delete the main worktree, the worktree you are standing in, or one
 with uncommitted changes. `--with-branch` also deletes the branch, but only
-when its work is in `HEAD` of the main worktree — either merged there, or
+when its work is in `HEAD` of the main worktree or in its recorded local
+parent branch — either merged there, or
 [squash or rebase merged](clean.md#a-squash-merge-counts-as-merged);
 `--force` overrides both checks. `--no-hooks` skips the `pre_remove` and `post_remove` hooks, which is
 the way out when a hook itself is what stands between you and a stale
