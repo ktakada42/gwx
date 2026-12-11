@@ -46,7 +46,7 @@ fn open_tty() -> Result<File> {
 /// layout is the part worth testing. The event loops own the terminal, so they
 /// are where the question gets asked — once per frame, which is also what keeps
 /// a resize taking effect on the next redraw.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Size {
     cols: usize,
     rows: u16,
@@ -257,12 +257,14 @@ pub fn pick(repo: &Repo) -> Result<Outcome> {
     let mut status = StatusFeed::spawn(repo, &picker.items);
     let mut message: Option<String> = None;
 
+    let mut previous = None;
     loop {
         draw(
             &mut screen.tty,
             &mut picker,
             message.as_deref(),
             Size::current()?,
+            &mut previous,
         )?;
 
         let Some(key) = next_key(&mut picker, &mut status)? else {
@@ -279,6 +281,8 @@ pub fn pick(repo: &Repo) -> Result<Outcome> {
             Step::Done(outcome) => return Ok(outcome),
             Step::Stay => {}
             Step::Delete => {
+                // The dialog draws directly to the same terminal.
+                previous = None;
                 message = delete_selected(repo, &mut screen.tty, &mut picker)?;
                 status = StatusFeed::spawn(repo, &picker.items);
             }
@@ -980,13 +984,66 @@ fn draw_prompt(out: &mut impl Write, picker: &Picker, matched: usize, cols: usiz
     Ok(())
 }
 
+/// Each entry holds the styled bytes for one physical terminal row.
+#[derive(PartialEq, Eq)]
+struct ListFrame {
+    size: Size,
+    lines: Vec<Vec<u8>>,
+}
+
+impl ListFrame {
+    fn paint(&self, out: &mut impl Write, previous: Option<&Self>) -> Result<()> {
+        if previous == Some(self) {
+            return Ok(());
+        }
+        let previous = previous.filter(|frame| frame.size == self.size);
+        let mut update = Vec::new();
+        // Keep long text on its own row, even in a very narrow terminal.
+        queue!(
+            update,
+            terminal::BeginSynchronizedUpdate,
+            terminal::DisableLineWrap
+        )?;
+        if previous.is_none() {
+            queue!(update, terminal::Clear(terminal::ClearType::All))?;
+        }
+
+        for (row, line) in self.lines.iter().enumerate() {
+            let old = previous.map_or(&[][..], |frame| frame.lines[row].as_slice());
+            if old == line {
+                continue;
+            }
+            queue!(update, cursor::MoveTo(0, row as u16))?;
+            if !old.is_empty() {
+                queue!(update, terminal::Clear(terminal::ClearType::CurrentLine))?;
+            }
+            update.extend_from_slice(line);
+        }
+
+        queue!(
+            update,
+            terminal::EnableLineWrap,
+            terminal::EndSynchronizedUpdate
+        )?;
+        out.write_all(&update)?;
+        out.flush()?;
+        Ok(())
+    }
+}
+
 fn draw(
     out: &mut impl Write,
     picker: &mut Picker,
     message: Option<&str>,
     size: Size,
+    previous: &mut Option<ListFrame>,
 ) -> Result<()> {
     let Size { cols, rows } = size;
+    if rows == 0 || cols == 0 {
+        *previous = None;
+        return Ok(());
+    }
+    let mut lines = vec![Vec::new(); usize::from(rows)];
     // The prompt, the header, the help line, and any message.
     let reserved = if message.is_some() { 4 } else { 3 };
     let height = (rows as usize).saturating_sub(reserved);
@@ -1017,9 +1074,7 @@ fn draw(
         cols,
     );
     queue!(
-        out,
-        terminal::Clear(terminal::ClearType::All),
-        cursor::MoveTo(0, 0),
+        lines[0],
         style::SetAttribute(style::Attribute::Bold),
         style::SetAttribute(style::Attribute::Underlined),
         style::Print(header),
@@ -1039,7 +1094,7 @@ fn draw(
             item.note.as_deref().unwrap_or(PENDING)
         );
         let line = fit(&line, cols);
-        queue!(out, cursor::MoveTo(0, row as u16 + 1))?;
+        let out = &mut lines[row + 1];
         if is_cursor {
             // Reverse video rather than a colour: it stays readable on any
             // theme, and highlights the row edge to edge.
@@ -1055,18 +1110,24 @@ fn draw(
     }
 
     if let Some(message) = message {
+        let line = &mut lines[usize::from(rows.saturating_sub(3))];
+        line.clear();
         queue!(
-            out,
-            cursor::MoveTo(0, rows.saturating_sub(3)),
-            style::Print(message.chars().take(cols).collect::<String>()),
+            line,
+            style::Print(message.chars().take(cols).collect::<String>())
         )?;
     }
-    queue!(out, cursor::MoveTo(0, rows.saturating_sub(2)))?;
-    draw_prompt(out, picker, matches.len(), cols)?;
+    let prompt = &mut lines[usize::from(rows.saturating_sub(2))];
+    prompt.clear();
+    draw_prompt(prompt, picker, matches.len(), cols)?;
 
-    queue!(out, cursor::MoveTo(0, rows.saturating_sub(1)))?;
-    draw_hints(out, &hints_that_fit(hints_for(picker), cols))?;
-    out.flush()?;
+    let hints = &mut lines[usize::from(rows - 1)];
+    hints.clear();
+    draw_hints(hints, &hints_that_fit(hints_for(picker), cols))?;
+
+    let frame = ListFrame { size, lines };
+    frame.paint(out, previous.as_ref())?;
+    *previous = Some(frame);
     Ok(())
 }
 
@@ -1761,11 +1822,57 @@ mod tests {
     const WIDE: Size = Size { cols: 80, rows: 24 };
 
     #[test]
+    fn navigation_only_repaints_the_old_and_new_selection() {
+        let mut p = picker();
+        let mut previous = None;
+        let mut bytes = Vec::new();
+        draw(&mut bytes, &mut p, None, WIDE, &mut previous).unwrap();
+
+        for action in [Action::Down, Action::Up] {
+            bytes.clear();
+            step(&mut p, action);
+            draw(&mut bytes, &mut p, None, WIDE, &mut previous).unwrap();
+            assert!(!bytes.windows(4).any(|part| part == b"\x1b[2J"));
+            let changed = Frame::parse(&bytes);
+            assert_eq!(changed.rows.keys().copied().collect::<Vec<_>>(), [1, 2]);
+            assert_eq!(changed.highlighted.len(), 1);
+            assert_eq!(changed.highlighted[0], changed.row(p.cursor as u16 + 1));
+        }
+
+        bytes.clear();
+        draw(&mut bytes, &mut p, None, WIDE, &mut previous).unwrap();
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn filtering_erases_rows_that_disappear() {
+        let mut p = picker();
+        let mut previous = None;
+        let mut bytes = Vec::new();
+        draw(&mut bytes, &mut p, None, WIDE, &mut previous).unwrap();
+
+        p.filter = "hotfix".into();
+        bytes.clear();
+        draw(&mut bytes, &mut p, None, WIDE, &mut previous).unwrap();
+        assert!(Frame::parse(&bytes).row(1).contains("hotfix"));
+        for row in 2..=4 {
+            let mut erase = Vec::new();
+            queue!(
+                erase,
+                cursor::MoveTo(0, row),
+                terminal::Clear(terminal::ClearType::CurrentLine)
+            )
+            .unwrap();
+            assert!(bytes.windows(erase.len()).any(|part| part == erase));
+        }
+    }
+
+    #[test]
     fn the_frame_puts_the_header_over_the_rows_it_labels() {
         let mut p = picker();
         p.items[0].is_current = true;
         p.items[1].note = Some("dirty, merged".to_string());
-        let frame = frame_of(|out| draw(out, &mut p, None, WIDE));
+        let frame = frame_of(|out| draw(out, &mut p, None, WIDE, &mut None));
 
         assert!(frame.row(0).starts_with("  WORKTREE"), "{:?}", frame.row(0));
         assert!(frame.row(0).contains("HEAD"));
@@ -1784,7 +1891,7 @@ mod tests {
     fn a_status_still_being_worked_out_says_so() {
         let mut p = picker();
         // What the first frame shows: nothing has come back from the feed yet.
-        let frame = frame_of(|out| draw(out, &mut p, None, WIDE));
+        let frame = frame_of(|out| draw(out, &mut p, None, WIDE, &mut None));
         assert!(frame.row(1).contains(PENDING), "{:?}", frame.row(1));
 
         // And once it has: an answer of "nothing to report" leaves the column
@@ -1792,7 +1899,7 @@ mod tests {
         // the wait.
         p.items[0].note = Some(String::new());
         p.items[1].note = Some("dirty".to_string());
-        let frame = frame_of(|out| draw(out, &mut p, None, WIDE));
+        let frame = frame_of(|out| draw(out, &mut p, None, WIDE, &mut None));
         assert!(!frame.row(1).contains(PENDING), "{:?}", frame.row(1));
         assert_eq!(frame.row(1).trim_end(), "  @                abc1234");
         assert!(frame.row(2).contains("dirty"), "{:?}", frame.row(2));
@@ -1802,7 +1909,7 @@ mod tests {
     fn the_cursor_row_is_highlighted_edge_to_edge() {
         let mut p = picker();
         p.cursor = 2;
-        let frame = frame_of(|out| draw(out, &mut p, None, WIDE));
+        let frame = frame_of(|out| draw(out, &mut p, None, WIDE, &mut None));
 
         let row = frame
             .highlighted
@@ -1819,7 +1926,7 @@ mod tests {
         // Wrapping would push the prompt and the help line off the bottom.
         let mut p = picker();
         let size = Size { cols: 24, rows: 24 };
-        let frame = frame_of(|out| draw(out, &mut p, None, size));
+        let frame = frame_of(|out| draw(out, &mut p, None, size, &mut None));
 
         for row in 0..=4 {
             assert_eq!(
@@ -1835,7 +1942,7 @@ mod tests {
     fn a_message_sits_above_the_prompt_and_is_cut_to_the_width() {
         let mut p = picker();
         let long = "failed to remove `feature/auth`: ".to_string() + &"x".repeat(200);
-        let frame = frame_of(|out| draw(out, &mut p, Some(&long), WIDE));
+        let frame = frame_of(|out| draw(out, &mut p, Some(&long), WIDE, &mut None));
 
         // Rows 21, 22, 23 of a 24-row terminal: message, prompt, hints.
         assert!(frame.row(21).starts_with("failed to remove"));
@@ -1850,10 +1957,10 @@ mod tests {
         // message, the list gives up its last row rather than the help line.
         let mut p = picker();
         let size = Size { cols: 80, rows: 5 };
-        let frame = frame_of(|out| draw(out, &mut p, None, size));
+        let frame = frame_of(|out| draw(out, &mut p, None, size, &mut None));
         assert!(frame.row(2).contains("feature/auth"));
 
-        let frame = frame_of(|out| draw(out, &mut p, Some("removed `hotfix`"), size));
+        let frame = frame_of(|out| draw(out, &mut p, Some("removed `hotfix`"), size, &mut None));
         assert!(!frame.row(2).contains("feature/auth"), "{:?}", frame.row(2));
         assert!(frame.row(2).starts_with("removed `hotfix`"));
     }
@@ -1864,7 +1971,7 @@ mod tests {
         p.cursor = 3;
         // Two rows of list, so the first two items have to scroll away.
         let size = Size { cols: 80, rows: 5 };
-        let frame = frame_of(|out| draw(out, &mut p, None, size));
+        let frame = frame_of(|out| draw(out, &mut p, None, size, &mut None));
 
         assert!(
             frame.row(1).contains("feature/billing"),
