@@ -72,7 +72,7 @@ pub struct AddArgs {
     #[arg(add = ArgValueCandidates::new(completion::addable_branches))]
     pub branch: String,
 
-    /// Start point for a newly created branch (commit, tag or branch)
+    /// Start point for a new branch. A named local branch is recorded as its parent
     #[arg(
         long,
         value_name = "COMMIT-ISH",
@@ -141,7 +141,7 @@ pub struct RemoveArgs {
     #[arg(add = ArgValueCandidates::new(completion::removable_worktrees))]
     pub name: String,
 
-    /// Remove the branch as well when it is merged into the main worktree
+    /// Also remove the branch when merged into the main worktree or its recorded parent
     #[arg(long)]
     pub with_branch: bool,
 

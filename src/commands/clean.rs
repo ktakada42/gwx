@@ -20,7 +20,7 @@ use crate::tui;
 /// What a worktree's state means for removing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// Merged into the main worktree's HEAD, with nothing uncommitted.
+    /// Merged into HEAD or the recorded parent, with nothing uncommitted.
     Done,
     /// Not merged, but every commit is on the upstream.
     Pushed,
@@ -96,7 +96,7 @@ pub fn run(args: CleanArgs) -> Result<()> {
         return Ok(());
     }
 
-    let Some(chosen) = tui::choose_to_clean(&candidates, args.with_branch)? else {
+    let Some(mut chosen) = tui::choose_to_clean(&candidates, args.with_branch)? else {
         return Ok(());
     };
     if chosen.is_empty() {
@@ -104,6 +104,20 @@ pub fn run(args: CleanArgs) -> Result<()> {
         return Ok(());
     }
 
+    // A selected parent may be the only ref that justifies deleting a child.
+    // Keep it available until every selected child has had its check.
+    if args.with_branch && chosen.len() > 1 {
+        let parents = git::branch_parents(&repo.main)?;
+        let mut order = crate::repo::parent_order(chosen.iter().map(|&i| {
+            let branch = candidates[i].worktree.branch.as_deref();
+            (
+                branch,
+                branch.and_then(|b| parents.get(b)).map(String::as_str),
+            )
+        }));
+        order.sort_by_key(|&(_, depth)| std::cmp::Reverse(depth));
+        chosen = order.into_iter().map(|(i, _)| chosen[i]).collect();
+    }
     let mut removed = 0;
     for index in chosen {
         let candidate = &candidates[index];
@@ -145,7 +159,7 @@ pub fn candidates(repo: &Repo) -> Result<Vec<Candidate>> {
 
     // Repository-wide calls, made once rather than once per worktree.
     let merges = git::MergeState::read(&repo.main)?;
-    let tracking = git::tracking(&repo.main)?;
+    let parents = git::branch_parents(&repo.main)?;
 
     // What is left is per worktree, and on a large working tree it is the
     // whole cost of the command: `git status` walks every tracked file, so a
@@ -163,10 +177,10 @@ pub fn candidates(repo: &Repo) -> Result<Vec<Candidate>> {
 
     Ok(std::thread::scope(|scope| {
         // Every worker reads the same three answers and owns none of them.
-        let (main, merges, tracking) = (&main, &merges, &tracking);
+        let (main, merges, parents) = (&main, &merges, &parents);
         let workers: Vec<_> = removable
             .iter()
-            .map(|worktree| scope.spawn(move || describe(repo, worktree, main, merges, tracking)))
+            .map(|worktree| scope.spawn(move || describe(repo, worktree, main, merges, parents)))
             .collect();
         workers.into_iter().filter_map(|w| w.join().ok()).collect()
     }))
@@ -182,16 +196,16 @@ fn describe(
     worktree: &Worktree,
     main: &Worktree,
     merges: &git::MergeState,
-    tracking: &BTreeMap<String, Tracking>,
+    parents: &BTreeMap<String, String>,
 ) -> Candidate {
     let dirty = git::is_dirty(&worktree.path).unwrap_or(false);
     let branch = worktree.branch.as_deref();
-    let merged = branch.map_or(Merged::No, |b| merges.of(b));
-    let track = branch
-        .and_then(|b| tracking.get(b).copied())
-        .unwrap_or(Tracking::Untracked);
+    let (merged, target) = branch.map_or((Merged::No, None), |b| {
+        merges.of(b, parents.get(b).map(String::as_str))
+    });
+    let track = branch.map_or(Tracking::Untracked, |b| merges.tracking(b));
 
-    let (state, note) = classify(dirty, merged, track);
+    let (state, note) = classify(dirty, merged, track, target.unwrap_or("HEAD"));
     Candidate {
         name: repo.display_name(worktree, main),
         worktree: worktree.clone(),
@@ -206,7 +220,7 @@ fn describe(
 /// one: a squash or rebase merge leaves the work in `HEAD` under commits the
 /// branch never had, so the reason to believe it is not the reason a plain
 /// merge gives, and the row should not claim otherwise.
-fn classify(dirty: bool, merged: Merged, track: Tracking) -> (State, String) {
+fn classify(dirty: bool, merged: Merged, track: Tracking, target: &str) -> (State, String) {
     if dirty {
         return (
             State::Dirty,
@@ -214,12 +228,15 @@ fn classify(dirty: bool, merged: Merged, track: Tracking) -> (State, String) {
         );
     }
     let finished = match merged {
-        Merged::Commits => Some("merged into HEAD, nothing uncommitted"),
-        Merged::Changes => Some("squash or rebase merged into HEAD, nothing uncommitted"),
+        Merged::Commits => Some("merged"),
+        Merged::Changes => Some("squash or rebase merged"),
         Merged::New | Merged::No => None,
     };
     if let Some(note) = finished {
-        return (State::Done, note.to_string());
+        return (
+            State::Done,
+            format!("{note} into {target}, nothing uncommitted"),
+        );
     }
     if merged == Merged::New {
         return (State::Local, "new branch, no commits yet".to_string());
@@ -279,7 +296,7 @@ mod tests {
     fn uncommitted_changes_outrank_everything() {
         // Merged and pushed, but the edits in the working tree are the only
         // thing here that a removal could destroy.
-        let (state, note) = classify(true, Merged::Commits, Tracking::Pushed);
+        let (state, note) = classify(true, Merged::Commits, Tracking::Pushed, "HEAD");
         assert_eq!(state, State::Dirty);
         assert!(note.contains("uncommitted"));
     }
@@ -289,7 +306,7 @@ mod tests {
         // The commits are unreachable from HEAD and the work is on it, which
         // is what a squash or rebase merge leaves behind. Ticking the row is
         // the whole point; the note is there to say why gwx believes it.
-        let (state, note) = classify(false, Merged::Changes, Tracking::Gone);
+        let (state, note) = classify(false, Merged::Changes, Tracking::Gone, "HEAD");
         assert_eq!(state, State::Done);
         assert!(state.preselected());
         assert!(note.contains("squash or rebase"), "{note}");
@@ -297,16 +314,16 @@ mod tests {
 
     #[test]
     fn only_merged_and_clean_is_preselected() {
-        assert!(classify(false, Merged::Commits, Tracking::Pushed)
+        assert!(classify(false, Merged::Commits, Tracking::Pushed, "HEAD")
             .0
             .preselected());
-        assert!(!classify(false, Merged::New, Tracking::Untracked)
+        assert!(!classify(false, Merged::New, Tracking::Untracked, "HEAD")
             .0
             .preselected());
         for track in [Tracking::Pushed, Tracking::Ahead(2), Tracking::Gone] {
-            assert!(!classify(false, Merged::No, track).0.preselected());
+            assert!(!classify(false, Merged::No, track, "HEAD").0.preselected());
         }
-        assert!(!classify(true, Merged::Commits, Tracking::Pushed)
+        assert!(!classify(true, Merged::Commits, Tracking::Pushed, "HEAD")
             .0
             .preselected());
     }
@@ -314,19 +331,22 @@ mod tests {
     #[test]
     fn an_unmerged_branch_is_told_apart_by_its_upstream() {
         assert_eq!(
-            classify(false, Merged::No, Tracking::Pushed).0,
+            classify(false, Merged::No, Tracking::Pushed, "HEAD").0,
             State::Pushed,
             "everything is on the remote"
         );
         assert_eq!(
-            classify(false, Merged::No, Tracking::Ahead(3)).0,
+            classify(false, Merged::No, Tracking::Ahead(3), "HEAD").0,
             State::Local
         );
         assert_eq!(
-            classify(false, Merged::No, Tracking::Untracked).0,
+            classify(false, Merged::No, Tracking::Untracked, "HEAD").0,
             State::Local
         );
-        assert_eq!(classify(false, Merged::No, Tracking::Gone).0, State::Local);
+        assert_eq!(
+            classify(false, Merged::No, Tracking::Gone, "HEAD").0,
+            State::Local
+        );
     }
 
     #[test]
@@ -348,7 +368,7 @@ mod tests {
 
     #[test]
     fn the_note_says_how_many_commits_are_at_stake() {
-        let (_, note) = classify(false, Merged::No, Tracking::Ahead(3));
+        let (_, note) = classify(false, Merged::No, Tracking::Ahead(3), "HEAD");
         assert!(note.contains('3'), "{note}");
     }
 }

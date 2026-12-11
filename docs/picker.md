@@ -13,6 +13,10 @@
  up/down  move   enter  cd   ctrl-d   backspace  delete   esc  cancel
 ```
 
+The picker indents a child below its [recorded parent](commands.md#gwx-add).
+When the parent has no listed worktree the child appears at the top level.
+This grouping works with custom worktree paths and aliases.
+
 The table starts at the top, so the header sits against the rows it labels.
 The filter joins the help line at the bottom, where the things you operate
 live.
@@ -23,6 +27,7 @@ away reads as `0 of 4` rather than an unexplained blank screen.
 
 Each row says what you need before acting on it: `dirty` for uncommitted
 changes, `merged` when the branch is already in the main worktree's `HEAD`,
+`merged into <parent>` when only the recorded parent holds the work,
 `broken` when the checkout has lost the `.git` that ties it to the repository.
 The `STATUS` column fills in a moment after the list appears — working it out
 costs a `git status` per worktree, which the list does not wait for. Until the

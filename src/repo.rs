@@ -136,6 +136,50 @@ impl Repo {
     }
 }
 
+/// Preorder of listed branches with their display depth. Missing parents make
+/// roots. Keep input order among siblings and visit even cyclic settings once.
+pub fn parent_order<'a>(
+    rows: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)>,
+) -> Vec<(usize, usize)> {
+    let mut branches = BTreeMap::new();
+    let mut parents = Vec::new();
+    for (index, (branch, parent)) in rows.enumerate() {
+        if let Some(branch) = branch {
+            branches.entry(branch).or_insert(index);
+        }
+        parents.push(parent);
+    }
+    let count = parents.len();
+    let mut roots = Vec::new();
+    let mut children = vec![Vec::new(); count];
+    for (index, parent) in parents.into_iter().enumerate() {
+        match parent.and_then(|p| branches.get(p)) {
+            Some(&p) if p != index => children[p].push(index),
+            _ => roots.push(index),
+        }
+    }
+    let mut order = Vec::with_capacity(count);
+    let mut seen = vec![false; count];
+    let mut stack = Vec::new();
+    // A cycle has no root; visit any remaining rows after the rooted trees.
+    for root in roots.into_iter().chain(0..count) {
+        stack.push((root, 0));
+        while let Some((index, depth)) = stack.pop() {
+            if !seen[index] {
+                seen[index] = true;
+                order.push((index, depth));
+                stack.extend(
+                    children[index]
+                        .iter()
+                        .rev()
+                        .map(|&child| (child, depth + 1)),
+                );
+            }
+        }
+    }
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
