@@ -54,7 +54,11 @@ docs-only commit instant. Do not reach for `--no-verify`; fix the check.
 
 ## Working on the code
 
-- Every change is made in a git worktree, never in the main checkout.
+- For every change in this repository, create a dedicated branch and worktree
+  with `gwx add <branch>`. Make changes in that worktree and keep the main
+  checkout clean so independent tasks can run in parallel.
+- Once the task is complete and its changes are committed, run
+  `gwx remove <branch>` from the main checkout to remove the task's worktree.
 - `src/tui.rs` owns the interactive picker; it draws to `/dev/tty` because
   stdout carries the chosen directory back to the shell.
 - Anything the picker prints is plain ASCII. Arrows and box-drawing characters
