@@ -1595,16 +1595,9 @@ fn clean_and_remove_recognize_integration_into_a_recorded_local_parent() {
         let parent = PathBuf::from(fx.gwx_ok(["add", "parent"]));
         commit(&parent, "base", "parent work", "advance parent");
         let child = PathBuf::from(fx.gwx_ok(["add", "child", "--from", "parent"]));
-        let clean_row = || {
-            fx.gwx_ok(["clean", "--with-branch"])
-                .lines()
-                .find(|line| line.starts_with("child "))
-                .unwrap()
-                .to_string()
-        };
-        assert!(clean_row().contains("new branch"), "{method}");
+        assert!(child_clean_row(&fx).contains("new branch"), "{method}");
         commit(&child, "child.txt", "one", "child work");
-        assert!(clean_row().contains("no (local)"));
+        assert!(child_clean_row(&fx).contains("no (local)"));
         match method {
             "merge" => git(&parent, ["merge", "--no-ff", "--no-edit", "child"]),
             "ff" => git(&parent, ["merge", "--ff-only", "child"]),
@@ -1623,7 +1616,7 @@ fn clean_and_remove_recognize_integration_into_a_recorded_local_parent() {
             }
         }
         fx.gwx_ok(["remove", "parent"]);
-        let row = clean_row();
+        let row = child_clean_row(&fx);
         assert!(
             row.contains("merged into parent, nothing uncommitted"),
             "{method}: {row}"
@@ -1633,7 +1626,7 @@ fn clean_and_remove_recognize_integration_into_a_recorded_local_parent() {
             matches!(method, "squash" | "rebase")
         );
         std::fs::write(child.join("wip"), "unfinished").unwrap();
-        assert!(clean_row().contains("dirty"));
+        assert!(child_clean_row(&fx).contains("dirty"));
         assert!(!fx
             .gwx(["remove", "child", "--with-branch"])
             .status
@@ -1691,4 +1684,110 @@ fn parent_rename_retarget_and_conflicting_post_squash_edits_are_rechecked() {
         git_out(&fx.repo, ["branch", "--list", "child"]).trim(),
         "child"
     );
+}
+
+fn check_cleanup_after_rebase(replay_branch: &str) {
+    let fx = Fixture::new();
+    let parent = PathBuf::from(fx.gwx_ok(["add", "parent"]));
+    let child = PathBuf::from(fx.gwx_ok(["add", "child", "--from", "parent"]));
+    commit(&child, "child.txt", "first\n", "first child change");
+    commit(&child, "child.txt", "second\n", "second child change");
+    let original_tip = git_out(&child, ["rev-parse", "HEAD"]);
+    commit(&parent, "parent.txt", "independent\n", "advance parent");
+
+    let replay = if replay_branch == "child" {
+        child.clone()
+    } else {
+        PathBuf::from(fx.gwx_ok(["add", replay_branch, "--from", "child"]))
+    };
+    git(&replay, ["rebase", "parent"]);
+    assert_ne!(git_out(&replay, ["rev-parse", "HEAD"]), original_tip);
+    assert!(child_clean_row(&fx).contains("no (local)"));
+    git(&parent, ["merge", "--ff-only", replay_branch]);
+
+    let row = child_clean_row(&fx);
+    if replay_branch == "child" {
+        assert!(
+            row.contains("merged into parent, nothing uncommitted"),
+            "{row}"
+        );
+        assert!(!row.contains("squash or rebase"), "{row}");
+    } else {
+        // The local child still points to the original commits after a host
+        // replays its changes onto the parent using another checkout.
+        assert_eq!(git_out(&child, ["rev-parse", "HEAD"]), original_tip);
+        assert!(row.contains("squash or rebase merged into parent"), "{row}");
+    }
+    fx.gwx_ok(["remove", "child", "--with-branch"]);
+    assert!(!child.exists());
+    assert!(git_out(&fx.repo, ["branch", "--list", "child"]).is_empty());
+}
+
+fn child_clean_row(fx: &Fixture) -> String {
+    let table = fx.gwx_ok(["clean", "--with-branch"]);
+    table
+        .lines()
+        .find(|line| line.starts_with("child "))
+        .unwrap_or_else(|| panic!("missing child in {table}"))
+        .to_owned()
+}
+
+#[test]
+fn rebasing_the_child_then_fast_forwarding_its_parent_counts_as_merged() {
+    check_cleanup_after_rebase("child");
+}
+
+#[test]
+fn rebasing_a_copy_onto_the_parent_preserves_content_based_cleanup() {
+    check_cleanup_after_rebase("replayed");
+}
+
+fn check_cleanup_after_parent_deletion(merged_into_main: bool) {
+    let fx = Fixture::new();
+    let parent = PathBuf::from(fx.gwx_ok(["add", "parent"]));
+    let child = PathBuf::from(fx.gwx_ok(["add", "child", "--from", "parent"]));
+    commit(&child, "child.txt", "child work\n", "child work");
+    git(&parent, ["merge", "--no-ff", "--no-edit", "child"]);
+    assert!(child_clean_row(&fx).contains("merged into parent"));
+    if merged_into_main {
+        git(&fx.repo, ["merge", "--ff-only", "parent"]);
+    }
+    fx.gwx_ok(["remove", "parent"]);
+    git(&fx.repo, ["branch", "-D", "parent"]);
+    assert_eq!(
+        git_out(&fx.repo, ["config", "--get", "branch.child.gwx-base"]),
+        "parent"
+    );
+
+    let row = child_clean_row(&fx);
+    let removal = fx.gwx(["remove", "child", "--with-branch"]);
+    let branches = git_out(&fx.repo, ["branch", "--list", "child"]);
+    if merged_into_main {
+        assert!(row.contains("merged into HEAD"), "{row}");
+        assert!(
+            removal.status.success(),
+            "{}",
+            String::from_utf8_lossy(&removal.stderr)
+        );
+        assert!(branches.is_empty());
+    } else {
+        assert!(row.contains("no (local)"), "{row}");
+        assert!(!removal.status.success());
+        assert!(String::from_utf8_lossy(&removal.stderr).contains("not merged"));
+        assert_eq!(branches.trim(), "child");
+    }
+    assert!(
+        !child.exists(),
+        "remove handles the worktree before checking the branch"
+    );
+}
+
+#[test]
+fn deleting_the_parent_keeps_a_child_that_main_does_not_contain() {
+    check_cleanup_after_parent_deletion(false);
+}
+
+#[test]
+fn deleting_the_parent_allows_cleanup_when_main_contains_the_child() {
+    check_cleanup_after_parent_deletion(true);
 }
