@@ -93,17 +93,40 @@ pub fn run(args: AddArgs) -> Result<()> {
     // them itself, and only once it has accepted the branch name and the start
     // point — creating them here instead meant a name git was always going to
     // refuse still left an empty `worktrees/whatever` behind.
+    let parent = args
+        .from
+        .as_deref()
+        .and_then(|start| git::named_local_branch(&repo.main, start));
     git::run(
         &repo.main,
         git_args(&plan, &branch, &path, args.force, args.quiet),
     )
     .with_context(|| format!("failed to create worktree at {}", path.display()))?;
 
+    if let Some(parent) = &parent {
+        git::output(
+            &repo.main,
+            [
+                "config",
+                "--local",
+                "--replace-all",
+                &format!("branch.{branch}.gwx-base"),
+                parent,
+            ],
+        )
+        .with_context(|| format!("could not record parent `{parent}`; {}", left_behind(&path)))?;
+    }
+
     if !args.quiet {
         match &plan {
             Plan::Existing => eprintln!("Checked out existing branch `{branch}`"),
             Plan::Track(remote) => eprintln!("Created branch `{branch}` tracking `{remote}`"),
             Plan::Create(start) => eprintln!("Created branch `{branch}` from `{start}`"),
+        }
+        if let Some(parent) = parent {
+            eprintln!("Recorded parent branch `{parent}`");
+        } else if args.from.is_some() {
+            eprintln!("No parent branch recorded (start point does not name a local branch).");
         }
     }
 

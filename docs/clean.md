@@ -40,7 +40,7 @@ is *finished*, which is why only `done` is ticked for you.
 
 | State | Meaning | Removing the worktree | Also removing the branch |
 | --- | --- | --- | --- |
-| `done` | The work is in the main worktree's HEAD, nothing uncommitted | Loses nothing | Loses nothing; the work is in HEAD |
+| `done` | The work is in the main worktree's HEAD or the recorded parent, nothing uncommitted | Loses nothing | The work remains in the merge target |
 | `pushed` | Not merged, but every commit is on its upstream | Loses nothing | Loses nothing; the commits are on the remote |
 | `local` | Commits that are on no remote, or no upstream at all | Loses nothing; the branch keeps the commits | **Loses those commits** |
 | `dirty` | Uncommitted changes | **Loses them** | Same |
@@ -49,6 +49,12 @@ A branch whose upstream has been deleted from the remote counts as `local`: the
 commits may be on no remote any more, so gwx treats them as yours alone. In a
 "squash and merge" workflow that branch is usually `done` instead, for the
 reason below.
+
+When a branch has a [recorded parent](commands.md#gwx-add), gwx checks
+the main worktree's HEAD first, then the current tip of that local parent.
+The parent can be checked without an open worktree. A missing parent leaves
+only the HEAD check. After a remote merge, update the local target to make
+the merge visible to gwx.
 
 ## A squash merge counts as merged
 
@@ -70,9 +76,11 @@ feature/billing  yes             squash or rebase merged into HEAD, nothing unco
 The second is a content test: gwx merges the branch into `HEAD` in memory and
 asks whether the result differs from `HEAD`. Two things follow from that.
 
-- Work that was merged and then reverted is **not** `done`. Putting it back is
-  a change, so the trees differ and the branch keeps whatever state its
-  upstream gives it.
+- After a squash or rewritten rebase, reverting the changes or editing the
+  same lines can cause a difference or a conflict in the trial merge. In
+  either case gwx keeps the branch. Unrelated edits on the target can still
+  pass. With an ordinary merge, the original commits remain in the target's
+  history even after a revert, so ancestry still establishes integration.
 - A branch that changed nothing at all is not `done` either. It merges into
   anything without effect, which proves nothing about where its commits went.
 

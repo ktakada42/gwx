@@ -120,22 +120,35 @@ pub fn remove_worktree(repo: &Repo, worktree: &Worktree, opts: RemoveOptions) ->
         let Some(branch) = worktree.branch.as_deref() else {
             bail!("{}, but it had no branch to remove", removed());
         };
-        let merged = git::MergeState::read(&repo.main)?.of(branch);
-        if !opts.force && merged == Merged::No {
-            bail!(
-                "{}, but branch `{branch}` is not merged into HEAD of the main worktree and was kept; pass --force to delete it too",
-                removed()
-            );
-        }
-        // `git branch -d` runs the same ancestry test that misses a squash
-        // merge, so it would refuse the branch gwx has just decided is safe.
-        // Reaching for `-D` means gwx answers for the deletion, which is why
-        // the check behind `Merged::Changes` is the one that never says yes to
-        // work that was merged and then reverted.
-        let flag = if (merged == Merged::Commits || merged == Merged::New) && !opts.force {
-            "-d"
-        } else {
+        let flag = if opts.force {
             "-D"
+        } else {
+            let parents = git::branch_parents(&repo.main).with_context(removed)?;
+            let parent = parents.get(branch).map(String::as_str);
+            let (merged, target) = git::MergeState::read(&repo.main)
+                .with_context(removed)?
+                .of(branch, parent);
+            if merged == Merged::No {
+                let extra = parent
+                    .map(|p| format!(" or recorded parent `{p}`"))
+                    .unwrap_or_default();
+                bail!(
+                    "{}, but branch `{branch}` is not merged into HEAD of the main worktree{extra} and was kept; pass --force to delete it too",
+                    removed()
+                );
+            }
+            if let Some(parent) = target {
+                if !opts.quiet {
+                    eprintln!("Verified branch `{branch}` against parent `{parent}`");
+                }
+            }
+            // Git's -d checks ancestry against HEAD or upstream. gwx has
+            // verified rewritten commits and parent-only merges independently.
+            if target.is_some() || merged == Merged::Changes {
+                "-D"
+            } else {
+                "-d"
+            }
         };
         run_git(&repo.main, ["branch", flag, "--", branch], opts.quiet)
             .with_context(|| format!("failed to delete branch `{branch}`"))
